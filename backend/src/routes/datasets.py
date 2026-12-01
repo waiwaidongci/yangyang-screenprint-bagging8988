@@ -9,7 +9,7 @@ from src.enums import Role
 from src.errors import Problem
 from src.principal import current_user, require
 from src.schemas.datasets import DatasetDetail, DatasetInput, DatasetItem
-from src.services import datasets
+from src.services import calibration, datasets
 
 
 router = APIRouter(prefix=f"/{RESOURCE}", tags=["Observation batches"])
@@ -34,3 +34,9 @@ def ingest(data: DatasetInput, user=Depends(require(Role.ANALYST))):
 @router.get("/{dataset_id}", response_model=DatasetDetail)
 def inspect(dataset_id: UUID, _user=Depends(current_user)):
     return datasets.detail(dataset_id)
+
+
+@router.get("/{dataset_id}/calibration-impact")
+def calibration_impact(dataset_id: UUID, _user=Depends(current_user)):
+    """How late calibration findings affect one observation batch."""
+    return calibration.dataset_impact(dataset_id)

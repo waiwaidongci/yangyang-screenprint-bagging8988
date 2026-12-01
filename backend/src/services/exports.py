@@ -2,10 +2,24 @@ import csv
 import io
 
 from src.database import pool
+from src.domain import calibration as quarantine_domain
 from src.domain.contract import PRIMARY_OUTPUT, RESOURCE
 from src.enums import Verdict
 from src.errors import Problem
-from src.models import reviews, runs
+from src.models import calibration as quarantine_model, reviews, runs
+
+
+def _quarantine(conn, dataset_id):
+    return quarantine_model.quarantine_for_dataset(conn, dataset_id)
+
+
+def _impact(quarantined):
+    kinds = set(quarantined.values())
+    if 1 in kinds:
+        return "training"
+    if 0 in kinds:
+        return "hold_for_review"
+    return "none"
 
 
 def publication(run_id):
@@ -14,14 +28,19 @@ def publication(run_id):
         if run is None:
             raise Problem(404, "run_missing", "Run was not found.")
         review = reviews.retrieve(conn, run_id)
+        quarantined = _quarantine(conn, run["dataset_id"])
     if review is None or review["verdict"] != Verdict.APPROVE:
         raise Problem(409, "release_not_approved", "Publication requires reviewer approval.")
+    impact = _impact(quarantined)
+    handoff = quarantine_domain.handoff_status(run["report"], impact, set(quarantined))
     return {
         "release_id": run_id,
         "resource": RESOURCE,
         "dataset_id": run["dataset_id"],
         "dataset_sha256": run["report"]["dataset_sha256"],
         "handoff": run["report"]["handoff"],
+        "handoff_status": handoff,
+        "quarantined_ids": sorted(quarantined),
         "diagnostics": run["report"]["diagnostics"],
         "artifact": run["report"]["artifact"],
         "review": review,
@@ -30,10 +49,15 @@ def publication(run_id):
 
 def render_csv(release):
     artifact = release["artifact"]
+    # Mirror the releasable view: drop rows quarantined as misread readings.
+    records = artifact["records"]
+    quarantined = set(release.get("quarantined_ids", ()))
+    if quarantined:
+        records = quarantine_domain.filtered_records(release, quarantined)
     buffer = io.StringIO(newline="")
     writer = csv.DictWriter(buffer, fieldnames=artifact["columns"])
     writer.writeheader()
-    for row in artifact["records"]:
+    for row in records:
         # Untrusted sample IDs and categories must not become spreadsheet formulas.
         safe = {
             key: "'" + value if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")) else value
@@ -44,10 +68,20 @@ def render_csv(release):
 
 
 def artifact_slice(run_id, mode, limit, offset):
-    """Read a release's lineage and matching rows in their published order."""
+    """Read a release's lineage and matching rows in their published order.
+
+    A stopped handoff cannot be handed out. When only hold-for-review items
+    were misread, the original forecast is retained but the quarantined rows
+    are removed before the surviving items are re-checked and paged.
+    """
     release = publication(run_id)
+    if release["handoff_status"]["status"] == "stopped":
+        raise Problem(409, "handoff_stopped", release["handoff_status"]["detail"])
     artifact = release["artifact"]
     rows = artifact["records"]
+    quarantined = set(release["quarantined_ids"])
+    if quarantined:
+        rows = quarantine_domain.filtered_records(release, quarantined)
     if mode == "review":
         rows = [row for row in rows if row["review"]]
     elif mode == "routine":
@@ -62,12 +96,13 @@ def view_metadata(release, total, offset):
 def workflow_view(run_id, mode, limit, offset, selecting):
     """Expose an approved prediction as a bounded worklist for the receiving shift."""
     release, _, rows, page = artifact_slice(run_id, mode, limit, offset)
-    all_records = release["artifact"]["records"]
     if selecting and selecting != PRIMARY_OUTPUT:
         raise Problem(422, "invalid_work_plan_field", "Use this workflow's primary result for work planning.")
-    inspect = sum(bool(row["review"]) for row in all_records)
+    # Totals describe the rows that are actually releasable after quarantine,
+    # so they stay consistent with the paged items.
+    inspect = sum(bool(row["review"]) for row in rows)
     return {**view_metadata(release, len(rows), offset), "estimate_field": PRIMARY_OUTPUT,
-            "inspect_total": inspect, "routine_total": len(all_records) - inspect,
+            "inspect_total": inspect, "routine_total": len(rows) - inspect,
             "items": [work_item(row) for row in page]}
 
 def work_item(row):

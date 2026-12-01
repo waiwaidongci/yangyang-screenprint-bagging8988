@@ -9,7 +9,9 @@ from src.models import audit, datasets
 
 def prepare(data):
     try:
-        rows = normalize([row.model_dump() for row in data.rows])
+        # mode="json" renders datetimes (observed_at) as ISO strings so the
+        # checksum and the stored rows stay JSON-serialisable and deterministic.
+        rows = normalize([row.model_dump(mode="json") for row in data.rows])
     except ValueError as error:
         raise Problem(422, "invalid_observations", str(error)) from None
     if len(rows) < MIN_ROWS:

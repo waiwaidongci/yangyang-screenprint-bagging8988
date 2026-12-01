@@ -59,8 +59,30 @@ curl --fail http://127.0.0.1:18283/api/auth/login \
 | `dry_minutes` | 0–180 |
 | `strip_ml` | 0–650 |
 | `observed` | 0–1 |
+| `cup_id` | 可选，量杯标识，1–48 字符 |
+| `observed_at` | 可选，读数时刻（ISO-8601，带时区） |
+
+`cup_id` 与 `observed_at` 用于把晚到的量杯检定记录按「量杯 + 使用时段」追溯到具体观测；旧批次缺这两个字段仍可正常导入与计算。
 
 调优字段为 `members`。可查阅 `backend/src/domain/algorithm.py` 中的拟合、指标和导出字段。`fixture.py` 固定模拟数据随机种子，作业保存输入哈希及算法参数。演示数据用于验证代码和交接流程，门槛为该模拟团队的验收设置。
+
+## 晚到的量杯检定与交接单停发
+
+量杯在某时段读数错误、检定记录晚到时，审核员通过 `POST /api/calibrations` 提交 `cup_id`、`error_window_start`、`error_window_end` 和说明。系统按量杯与读数时刻追溯命中的观测并隔离（`quarantined_observations`），按影响分两类处置：
+
+- **错读进入训练或备液余量计算**（命中 `observed=1` 的已完成样条）：该运行的交接单**停发**。分析员调 `POST /api/calibrations/corrected-dataset` 剔除错读行生成干净批次，重新提交运行、重算后再走审核。
+- **错读只进入留验**（仅命中 `observed=0` 的待处理网版）：**原预报保留**，剔除错读留验项后用余下留验按原门槛（MAE ≤ 24 且留验不少于 8 张）重审；不足 8 张即停发。
+- **未用到错读的单照常发布**。
+
+`GET /api/runs/{id}/handoff-status` 返回 `released`、`released_with_quarantine` 或 `stopped`（含原因与留验门槛计数）；`GET /api/screen-reclaim-samples/{id}/calibration-impact` 查看批次级影响。停发后 `/release` 与 `/release/wash-fluid-plan` 拒绝出单，被隔离的留验项也无法再被领取。
+
+## 交接单领取
+
+审批通过且未停发的交接单可通过 `POST /api/runs/{id}/claims` 领取，请求体含 `item_id` 与 `claimant`，可带 `Idempotency-Key`：
+
+- 检定与领单并发时，**以先入账的为准**：同一 `(run, item)` 唯一，后到者得到 409 `handoff_item_claimed`。
+- 携带相同 `Idempotency-Key` 的**重试不重复登记**，返回原记录（200）；首次领取返回 201。
+- 已领走的单按原快照回读（`GET /api/runs/{id}/claims/{claim_id}`），交接单停发后凭旧单号也领不到新单——被隔离或停发的 `item_id` 返回 404 `handoff_item_unavailable`。
 
 ## 源码
 

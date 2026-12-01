@@ -1,4 +1,6 @@
 """Input contract for 丝印版退版耗液量."""
+from datetime import datetime
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -15,6 +17,9 @@ MIN_ROWS = 35
 
 PRIMARY_OUTPUT = 'predicted_strip_ml'
 
+# Minimum number of retained hold-for-review (留验) items for a releasable handoff.
+MIN_REVIEW_ITEMS = 8
+
 
 class Observation(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False, strict=True)
@@ -24,6 +29,10 @@ class Observation(BaseModel):
     dry_minutes: float = Field(ge=0, le=180)
     strip_ml: float = Field(ge=0, le=650)
     observed: int = Field(ge=0, le=1)
+    # Measuring cup identifier and the usage instant the reading was taken.
+    # Optional so historical batches without traceability stay valid.
+    cup_id: str | None = Field(default=None, min_length=1, max_length=48)
+    observed_at: datetime | None = None
 
 
 class Parameters(BaseModel):
